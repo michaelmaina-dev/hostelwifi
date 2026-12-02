@@ -1,6 +1,7 @@
 import re
 import time
 import threading
+from html import escape as html_escape
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, BackgroundTasks, HTTPException, Request
@@ -262,7 +263,7 @@ def payment_page(db: Session = Depends(get_db)):
     package_cards = ""
     for pkg in packages:
         package_cards += f"""
-        <button class="package" onclick="pay({pkg.id}, this)">
+        <button class="package" data-name="{html_escape(pkg.name)}" data-price="{int(pkg.price)}" onclick="pay({pkg.id}, this)">
             <div class="package-top">
                 <span class="package-name">{pkg.name}</span>
                 <div class="bars">{signal_bars(pkg)}</div>
@@ -555,6 +556,41 @@ def payment_page(db: Session = Depends(get_db)):
 
             #recover-box.open {{ display: block; }}
 
+            #fail-modal {{
+                display: none;
+                position: fixed;
+                inset: 0;
+                background: rgba(0, 0, 0, 0.55);
+                align-items: center;
+                justify-content: center;
+                padding: 20px;
+                z-index: 1000;
+            }}
+
+            #fail-modal.open {{
+                display: flex;
+            }}
+
+            .modal-box {{
+                background: var(--bg);
+                color: var(--text);
+                border: 1px solid var(--border);
+                border-radius: 14px;
+                padding: 22px;
+                max-width: 360px;
+                width: 100%;
+            }}
+
+            .modal-box h3 {{
+                margin: 0 0 10px;
+                font-size: 18px;
+            }}
+
+            .modal-box p {{
+                margin: 0 0 16px;
+                line-height: 1.5;
+            }}
+
             .contact {{
                 margin-top: 32px;
                 padding-top: 20px;
@@ -624,7 +660,7 @@ def payment_page(db: Session = Depends(get_db)):
                 <div id="phone-step" style="display:none;">
                     <label for="phone">Enter your phone number to pay</label>
                     <input type="tel" id="phone" placeholder="0743512704" />
-                    <button class="primary" onclick="confirmPay()">Pay Now</button>
+                    <button class="primary" id="pay-btn" onclick="confirmPay()">Pay Now</button>
                 </div>
 
                 <p class="note">Paid but didn't get your password? Open the <button type="button" class="link-btn" onclick="openRecovery()">Log In tab</button> and request it with your phone number. We'll text it to you.</p>
@@ -658,6 +694,13 @@ def payment_page(db: Session = Depends(get_db)):
             </div>
         </div>
 
+        <div id="fail-modal" role="dialog" aria-modal="true" aria-labelledby="fail-title">
+            <div class="modal-box">
+                <h3 id="fail-title">We couldn't send the M-Pesa prompt</h3>
+                <p>Please send <b id="fail-amount"></b> directly to <b>0745136987</b> by M-Pesa, using the phone number you entered. You will receive your password shortly.</p>
+                <button class="primary" type="button" onclick="closeFailModal()">OK</button>
+            </div>
+        </div>
         <script>
             function toggleRecovery() {{
                 const box = document.getElementById('recover-box');
@@ -771,14 +814,57 @@ def payment_page(db: Session = Depends(get_db)):
             }}
 
             let selectedPackageId = null;
+            let selectedName = "";
+            let selectedPrice = "";
+            let payLockTimer = null;
+            let pollTimer = null;
 
             function pay(packageId, btn) {{
                 selectedPackageId = packageId;
+                selectedName = btn.dataset.name || "";
+                selectedPrice = btn.dataset.price || "";
                 document.getElementById('package-list').style.display = 'none';
                 document.getElementById('phone-step').style.display = 'block';
             }}
 
+            function showFailModal() {{
+                const amount = selectedPrice ? `KES ${{selectedPrice}}` : "the amount";
+                document.getElementById("fail-amount").textContent = amount + (selectedName ? ` (${{selectedName}})` : "");
+                document.getElementById("fail-modal").classList.add("open");
+            }}
+
+            function closeFailModal() {{
+                document.getElementById("fail-modal").classList.remove("open");
+            }}
+
+            // Disables the Pay button and shows a countdown, so a customer can't
+            // fire several prompts in a row.
+            function lockPayButton(seconds) {{
+                const btn = document.getElementById("pay-btn");
+                if (payLockTimer) clearInterval(payLockTimer);
+                let left = Math.max(1, Math.ceil(seconds));
+                btn.disabled = true;
+                const tick = () => {{
+                    if (left <= 0) {{
+                        clearInterval(payLockTimer);
+                        payLockTimer = null;
+                        btn.disabled = false;
+                        btn.innerText = "Pay Now";
+                        return;
+                    }}
+                    const m = Math.floor(left / 60);
+                    const s = String(left % 60).padStart(2, "0");
+                    btn.innerText = `Wait ${{m}}:${{s}} to retry`;
+                    left--;
+                }};
+                tick();
+                payLockTimer = setInterval(tick, 1000);
+            }}
+
             async function confirmPay() {{
+                const btn = document.getElementById("pay-btn");
+                if (btn.disabled) return;
+
                 const phone = document.getElementById("phone").value.trim();
                 const status = document.getElementById("status");
 
@@ -788,6 +874,7 @@ def payment_page(db: Session = Depends(get_db)):
                     return;
                 }}
 
+                lockPayButton(20);
                 status.innerText = "Sending request to your phone...";
                 status.className = "visible";
 
@@ -795,43 +882,60 @@ def payment_page(db: Session = Depends(get_db)):
                     const response = await fetch(`/paystack/pay?package_id=${{selectedPackageId}}&phone_number=${{encodeURIComponent(phone)}}`, {{
                         method: "POST"
                     }});
-                    const data = await response.json();
-                    const paymentId = data.payment_id;
-                    const statusToken = data.status_token;
+                    let data = null;
+                    try {{ data = await response.json(); }} catch (e) {{ data = null; }}
 
-                    if (response.ok) {{
-                        status.innerHTML = "Check your phone and enter your M-Pesa PIN to complete payment.";
+                    if (response.ok && data && data.payment_id) {{
+                        lockPayButton(120);
+                        status.innerHTML = "Check your phone and enter your M-Pesa PIN to complete payment.<br><small>Please don't tap Pay again. If you cancel the prompt, you can ask for a new one when the timer ends.</small>";
                         status.className = "visible success";
-
-                        pollForActivation(paymentId, statusToken, status);
-                    }} else {{
-                        status.innerText = data.message || "Something went wrong. Try again.";
+                        if (pollTimer) clearInterval(pollTimer);
+                        pollForActivation(data.payment_id, data.status_token, status);
+                    }} else if (response.status === 429 && data && typeof data.detail === "string") {{
+                        lockPayButton(data.retry_after || 30);
+                        status.innerText = data.detail;
                         status.className = "visible";
+                    }} else if ((response.status === 400 || response.status === 404) && data && typeof data.detail === "string") {{
+                        lockPayButton(5);
+                        status.innerText = data.detail;
+                        status.className = "visible";
+                    }} else {{
+                        lockPayButton(15);
+                        status.innerText = "We couldn't send the M-Pesa prompt.";
+                        status.className = "visible";
+                        showFailModal();
                     }}
                 }} catch (err) {{
+                    lockPayButton(15);
                     status.innerText = "Network error. Check your connection and try again.";
                     status.className = "visible";
+                    showFailModal();
                 }}
             }}
 
             function pollForActivation(paymentId, statusToken, status) {{
                 let attempts = 0;
-                const interval = setInterval(async () => {{
+                pollTimer = setInterval(async () => {{
                     attempts++;
-                    const res = await fetch(`/paystack/status/${{paymentId}}?t=${{encodeURIComponent(statusToken || "")}}`);
-                    const data = await res.json();
+                    let data = null;
+                    try {{
+                        const res = await fetch(`/paystack/status/${{paymentId}}?t=${{encodeURIComponent(statusToken || "")}}`);
+                        data = await res.json();
+                    }} catch (e) {{
+                        data = null;
+                    }}
 
-                    if (data.activated) {{
-                        clearInterval(interval);
+                    if (data && data.activated) {{
+                        clearInterval(pollTimer);
                         status.innerHTML = `
                             ✅ Payment successful! Connecting you now...<br><br>
                             <small>If it doesn't connect automatically, use:<br>
                             Username: <b>${{data.username}}</b> — Password: <b>${{data.password}}</b></small>
                         `;
                         autoLogin(data.username, data.password);
-                    }} else if (attempts > 20) {{
-                        clearInterval(interval);
-                        status.innerHTML = "Still waiting for payment confirmation. If you completed payment, please contact us.";
+                    }} else if (attempts > 66) {{
+                        clearInterval(pollTimer);
+                        status.innerHTML = "No payment received yet. If you completed payment, please contact us on 0745136987 / 0743512704. Otherwise you can ask for a new prompt when the timer ends.";
                     }}
                 }}, 3000);
             }}
